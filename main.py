@@ -274,3 +274,4 @@ $("go").onclick=async()=>{
         if(s.done){
           clearInterval(t);$("go").disabled=false;
           if(s.error){$("msg").className="err";$("msg").textContent="Lỗi: "+s
+          """
