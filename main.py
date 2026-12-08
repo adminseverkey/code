@@ -16,10 +16,11 @@ MAX_MB = int(os.environ.get("MAX_MB", "300"))
 KEEP_SECONDS = 3600
 
 app = FastAPI()
-pool = ThreadPoolExecutor(max_workers=1)  # 1 job tại một thời điểm để tiết kiệm RAM
+pool = ThreadPoolExecutor(max_workers=1)
 jobs = {}
 _ocr = None
 CJK = re.compile(r"[\u4e00-\u9fff]")
+PREVIEW_MAX = 40  # số câu hiển thị cho client
 
 
 def get_ocr():
@@ -45,6 +46,31 @@ def fmt_time(sec):
     return f"{h:02}:{m:02}:{s:02},{ms:03}"
 
 
+def probe_duration(path):
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=nw=1:nk=1", path],
+        capture_output=True, text=True,
+    )
+    try:
+        return float(r.stdout.strip())
+    except Exception:
+        return 0.0
+
+
+def auto_fps(duration):
+    """Video ngắn quét dày, video dài quét thưa để tiết kiệm thời gian."""
+    if duration <= 0:
+        return 2
+    if duration < 120:
+        return 4
+    if duration < 600:
+        return 3
+    if duration < 1800:
+        return 2
+    return 1
+
+
 def read_text(path):
     result, _ = get_ocr()(path)
     if not result:
@@ -55,33 +81,54 @@ def read_text(path):
     return text if CJK.search(text) else ""
 
 
-def translate_all(texts):
+def push_preview(j, src, dst):
+    j["translated"] += 1
+    j["preview"].append({"src": src, "dst": dst})
+    if len(j["preview"]) > PREVIEW_MAX:
+        j["preview"] = j["preview"][-PREVIEW_MAX:]
+    if j["total_cues"]:
+        j["progress"] = 78 + int(20 * j["translated"] / j["total_cues"])
+
+
+def translate_all(texts, j):
     from deep_translator import GoogleTranslator
 
     tr = GoogleTranslator(source="zh-CN", target="vi")
     cache = {}
-    for t in texts:
+    j["total_cues"] = len(texts)
+    for idx, t in enumerate(texts):
         if t in cache:
+            # đã dịch trước đó, vẫn tính vào tiến trình nhưng không gọi API
+            j["translated"] = idx + 1
+            if j["total_cues"]:
+                j["progress"] = 78 + int(20 * j["translated"] / j["total_cues"])
             continue
+        j["stage"] = f"Đang dịch câu {idx + 1}/{len(texts)}..."
         for attempt in range(3):
             try:
                 cache[t] = tr.translate(t) or t
                 break
             except Exception:
-                time.sleep(1.5 * (attempt + 1))
+                time.sleep(1.2 * (attempt + 1))
         else:
             cache[t] = t
+        push_preview(j, t, cache[t])
+        time.sleep(0.05)  # cho client kịp đọc
     return cache
 
 
-def run_job(job_id, top, bottom, fps, burn):
+def run_job(job_id, top, bottom, burn):
     j = jobs[job_id]
     d = j["dir"]
     try:
+        duration = probe_duration(os.path.join(d, "in.mp4"))
+        fps = auto_fps(duration)
+        j["fps"] = fps
+
         frames = os.path.join(d, "frames")
         os.makedirs(frames, exist_ok=True)
 
-        j.update(stage="Đang tách khung hình...", progress=3)
+        j.update(stage=f"Đang tách khung hình (quét {fps} fps)...", progress=3)
         h = max(bottom - top, 5) / 100
         vf = f"fps={fps},crop=iw:ih*{h}:0:ih*{top / 100}"
         sh(["ffmpeg", "-y", "-i", "in.mp4", "-vf", vf, "-q:v", "3",
@@ -90,7 +137,6 @@ def run_job(job_id, top, bottom, fps, burn):
         if not files:
             raise RuntimeError("Không tách được khung hình nào")
 
-        # OCR + gộp các khung giống nhau thành một dòng phụ đề
         cues, cur, miss = [], None, 0
         n = len(files)
         for i, name in enumerate(files):
@@ -125,8 +171,9 @@ def run_job(job_id, top, bottom, fps, burn):
                 c["end"] = min(c["end"], cues[k + 1]["start"])
             c["end"] = max(c["end"], c["start"] + 0.5)
 
-        j.update(stage="Đang dịch sang tiếng Việt...", progress=78)
-        cache = translate_all([c["text"] for c in cues])
+        j.update(stage="Đang dịch sang tiếng Việt...", progress=78,
+                 total_cues=len(cues), translated=0, preview=[])
+        cache = translate_all([c["text"] for c in cues], j)
 
         with open(os.path.join(d, "out.srt"), "w", encoding="utf-8") as f:
             for k, c in enumerate(cues, 1):
@@ -135,7 +182,7 @@ def run_job(job_id, top, bottom, fps, burn):
         j["has_srt"] = True
 
         if burn:
-            j.update(stage="Đang ghép phụ đề vào video...", progress=88)
+            j.update(stage="Đang ghép phụ đề vào video...", progress=92)
             box = (f"drawbox=x=0:y=ih*{top / 100}:w=iw:h=ih*{(bottom - top) / 100}"
                    f":color=black:t=fill")
             sub = ("subtitles=out.srt:force_style="
@@ -147,7 +194,7 @@ def run_job(job_id, top, bottom, fps, burn):
 
         shutil.rmtree(frames, ignore_errors=True)
         j.update(stage="Hoàn tất", progress=100, done=True)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         j.update(error=str(e), stage="Lỗi", done=True)
 
 
@@ -165,13 +212,11 @@ async def upload(
     file: UploadFile = File(...),
     top: int = Form(80),
     bottom: int = Form(100),
-    fps: int = Form(2),
     burn: bool = Form(True),
 ):
     cleanup()
     top = max(0, min(top, 95))
     bottom = max(top + 5, min(bottom, 100))
-    fps = max(1, min(fps, 4))
     job_id = uuid.uuid4().hex[:12]
     d = os.path.join(BASE, job_id)
     os.makedirs(d)
@@ -184,10 +229,12 @@ async def upload(
                 shutil.rmtree(d, ignore_errors=True)
                 raise HTTPException(413, f"Video quá lớn (tối đa {MAX_MB}MB)")
             f.write(chunk)
-    jobs[job_id] = {"dir": d, "stage": "Đang chờ xử lý...", "progress": 0,
-                    "done": False, "error": None,
-                    "has_srt": False, "has_video": False}
-    pool.submit(run_job, job_id, top, bottom, fps, burn)
+    jobs[job_id] = {
+        "dir": d, "stage": "Đang chờ xử lý...", "progress": 0,
+        "done": False, "error": None, "has_srt": False, "has_video": False,
+        "fps": 0, "total_cues": 0, "translated": 0, "preview": [],
+    }
+    pool.submit(run_job, job_id, top, bottom, burn)
     return {"job_id": job_id}
 
 
@@ -218,60 +265,181 @@ def index():
     return HTML
 
 
-HTML = """<!doctype html>
+HTML = r"""<!doctype html>
 <html lang="vi"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Dịch phụ đề cứng Trung → Việt</title>
 <style>
-body{font-family:system-ui,sans-serif;max-width:520px;margin:0 auto;padding:16px;line-height:1.5}
-h1{font-size:1.3rem}
-label{display:block;margin:12px 0 4px;font-weight:600}
-input[type=file],button{width:100%;padding:10px;font-size:1rem}
-button{margin-top:16px;border:0;border-radius:8px;background:#2563eb;color:#fff}
-button:disabled{background:#94a3b8}
+:root{--blue:#2563eb;--green:#16a34a;--bg:#f8fafc}
+*{box-sizing:border-box}
+body{font-family:system-ui,-apple-system,sans-serif;max-width:560px;margin:0 auto;
+  padding:16px;line-height:1.5;background:var(--bg);color:#0f172a}
+h1{font-size:1.25rem;text-align:center;margin:.2rem 0 1rem}
+h1 span{background:linear-gradient(90deg,#2563eb,#7c3aed);-webkit-background-clip:text;
+  -webkit-text-fill-color:transparent}
+label{display:block;margin:12px 0 4px;font-weight:600;font-size:.92rem}
+input[type=file],button{width:100%;padding:12px;font-size:1rem;border-radius:10px;border:1px solid #cbd5e1}
+button{margin-top:16px;border:0;background:var(--blue);color:#fff;font-weight:600;
+  cursor:pointer;transition:transform .15s, background .2s}
+button:active{transform:scale(.98)}
+button:disabled{background:#94a3b8;cursor:not-allowed}
+button.working{background:linear-gradient(90deg,#2563eb,#4f46e5,#7c3aed,#2563eb);
+  background-size:300% 100%;animation:slide 2s linear infinite}
+@keyframes slide{to{background-position:300% 0}}
 .row{display:flex;gap:8px}.row>div{flex:1}
-input[type=number]{width:100%;padding:8px;font-size:1rem;box-sizing:border-box}
-.bar{height:12px;background:#e2e8f0;border-radius:6px;margin-top:16px;overflow:hidden}
-.bar>div{height:100%;width:0;background:#2563eb;transition:width .3s}
-#msg{margin-top:8px}.err{color:#dc2626}
-a.dl{display:block;margin-top:10px;padding:10px;text-align:center;background:#16a34a;color:#fff;border-radius:8px;text-decoration:none}
-small{color:#64748b}
+input[type=number]{width:100%;padding:9px;font-size:1rem;border-radius:8px;border:1px solid #cbd5e1}
+.bar{height:14px;background:#e2e8f0;border-radius:8px;margin-top:18px;overflow:hidden;position:relative}
+.bar>div{height:100%;width:0;border-radius:8px;transition:width .5s ease;
+  background:linear-gradient(90deg,#2563eb,#7c3aed);position:relative}
+.bar>div::after{content:"";position:absolute;inset:0;
+  background:linear-gradient(90deg,transparent,rgba(255,255,255,.5),transparent);
+  animation:shimmer 1.4s infinite}
+@keyframes shimmer{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
+#msg{margin-top:10px;font-size:.9rem;color:#475569;min-height:1.2em;display:flex;
+  align-items:center;gap:8px}
+#msg.working::before{content:"";width:14px;height:14px;border:2px solid #cbd5e1;
+  border-top-color:#2563eb;border-radius:50%;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+#msg.err{color:#dc2626}
+#msg.err::before{display:none}
+a.dl{display:block;margin-top:12px;padding:12px;text-align:center;background:var(--green);
+  color:#fff;border-radius:10px;text-decoration:none;font-weight:600;
+  animation:pop .35s cubic-bezier(.18,1.4,.4,1)}
+a.dl.video{background:#0ea5e9}
+a.dl:hover{filter:brightness(1.08)}
+@keyframes pop{from{opacity:0;transform:translateY(8px) scale(.96)}to{opacity:1;transform:none}}
+small{color:#64748b;font-size:.8rem}
+.panel{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px;margin-top:14px;
+  animation:pop .35s ease}
+.panel h3{margin:0 0 8px;font-size:.95rem;display:flex;justify-content:space-between;align-items:center}
+.panel h3 .badge{background:#eff6ff;color:#2563eb;font-size:.75rem;padding:2px 8px;border-radius:99px;
+  font-weight:600}
+.plist{max-height:320px;overflow-y:auto;display:flex;flex-direction:column;gap:8px}
+.cue{background:#f8fafc;border-left:3px solid #2563eb;border-radius:8px;padding:8px 10px;
+  font-size:.88rem;animation:slidein .35s ease}
+.cue .src{color:#64748b;font-size:.82rem;margin-bottom:2px}
+.cue .dst{color:#0f172a;font-weight:500}
+.cue .num{font-size:.7rem;color:#94a3b8}
+@keyframes slidein{from{opacity:0;transform:translateX(-10px)}to{opacity:1;transform:none}}
+.counter{font-size:.82rem;color:#475569;margin-top:8px;display:flex;justify-content:space-between}
+.chk{display:flex;align-items:center;gap:8px;margin-top:12px;font-size:.9rem}
+.chk input{width:auto}
 </style></head><body>
-<h1>Dịch phụ đề cứng Trung → Việt</h1>
+<h1>Dịch phụ đề cứng <span>Trung → Việt</span></h1>
 <label>Video (mp4)</label>
 <input type="file" id="file" accept="video/*">
 <div class="row">
-  <div><label>Vùng phụ đề: từ % chiều cao</label><input type="number" id="top" value="80" min="0" max="95"></div>
-  <div><label>đến %</label><input type="number" id="bottom" value="100" min="5" max="100"></div>
+  <div><label>Vùng phụ đề: từ % chiều cao</label>
+    <input type="number" id="top" value="80" min="0" max="95"></div>
+  <div><label>đến %</label>
+    <input type="number" id="bottom" value="100" min="5" max="100"></div>
 </div>
 <small>Phụ đề thường nằm ở khoảng 80–100% phía dưới video.</small>
-<label>Số khung hình/giây để quét</label>
-<input type="number" id="fps" value="2" min="1" max="4">
-<label><input type="checkbox" id="burn" checked> Ghép phụ đề vào video (che phụ đề cũ)</label>
-<button id="go">Bắt đầu</button>
+<div class="chk"><input type="checkbox" id="burn" checked>
+  <label for="burn" style="margin:0">Ghép phụ đề vào video (che phụ đề cũ)</label></div>
+<button id="go">Bắt đầu dịch</button>
 <div class="bar"><div id="p"></div></div>
 <div id="msg"></div>
 <div id="out"></div>
+
 <script>
-const $=id=>document.getElementById(id);
-$("go").onclick=async()=>{
-  const f=$("file").files[0];
-  if(!f){$("msg").textContent="Hãy chọn video trước.";return;}
-  $("go").disabled=true;$("out").innerHTML="";$("msg").className="";
-  $("msg").textContent="Đang tải video lên...";$("p").style.width="0";
-  const fd=new FormData();
-  fd.append("file",f);fd.append("top",$("top").value);fd.append("bottom",$("bottom").value);
-  fd.append("fps",$("fps").value);fd.append("burn",$("burn").checked);
-  try{
-    const r=await fetch("/upload",{method:"POST",body:fd});
-    if(!r.ok){throw new Error((await r.json()).detail||"Tải lên thất bại");}
-    const {job_id}=await r.json();
-    const t=setInterval(async()=>{
-      try{
-        const s=await (await fetch("/status/"+job_id)).json();
-        $("p").style.width=s.progress+"%";$("msg").textContent=s.stage;
-        if(s.done){
-          clearInterval(t);$("go").disabled=false;
-          if(s.error){$("msg").className="err";$("msg").textContent="Lỗi: "+s
-          """
+const $ = id => document.getElementById(id);
+let pollTimer = null;
+
+function setWorking(on){
+  $("msg").className = on ? "working" : "";
+  $("go").classList.toggle("working", on);
+}
+
+$("go").onclick = async () => {
+  const f = $("file").files[0];
+  if (!f) { $("msg").className = "err"; $("msg").textContent = "Hãy chọn video trước."; return; }
+  $("go").disabled = true;
+  $("out").innerHTML = "";
+  $("msg").className = "working";
+  $("msg").textContent = "Đang tải video lên...";
+  $("p").style.width = "0%";
+
+  const fd = new FormData();
+  fd.append("file", f);
+  fd.append("top", $("top").value);
+  fd.append("bottom", $("bottom").value);
+  fd.append("burn", $("burn").checked);
+
+  try {
+    const r = await fetch("/upload", { method: "POST", body: fd });
+    if (!r.ok) throw new Error((await r.json()).detail || "Tải lên thất bại");
+    const { job_id } = await r.json();
+    startPolling(job_id);
+  } catch (e) {
+    setWorking(false);
+    $("go").disabled = false;
+    $("msg").className = "err";
+    $("msg").textContent = "Lỗi: " + e.message;
+  }
+};
+
+function startPolling(jobId){
+  let lastPreview = 0;
+  pollTimer = setInterval(async () => {
+    try {
+      const s = await (await fetch("/status/" + jobId)).json();
+      $("p").style.width = s.progress + "%";
+      $("msg").textContent = s.stage;
+      setWorking(!s.done);
+
+      // Panel tiến trình dịch
+      if (s.total_cues > 0) {
+        renderTranslation(s);
+      }
+
+      if (s.done) {
+        clearInterval(pollTimer);
+        $("go").disabled = false;
+        setWorking(false);
+        if (s.error) {
+          $("msg").className = "err";
+          $("msg").textContent = "Lỗi: " + s.error;
+          return;
+        }
+        let out = "";
+        if (s.has_srt) out += `<a class="dl" href="/download/${jobId}/srt" download>⬇ Tải phụ đề .srt</a>`;
+        if (s.has_video) out += `<a class="dl video" href="/download/${jobId}/video" download>⬇ Tải video đã ghép sub</a>`;
+        $("out").innerHTML = out;
+      }
+    } catch (e) {
+      clearInterval(pollTimer);
+      $("go").disabled = false;
+      setWorking(false);
+      $("msg").className = "err";
+      $("msg").textContent = "Mất kết nối: " + e.message;
+    }
+  }, 900);
+}
+
+function renderTranslation(s){
+  const pct = s.total_cues ? Math.round(100 * s.translated / s.total_cues) : 0;
+  let html = `<div class="panel">
+    <h3>Tiến trình dịch <span class="badge">${s.translated}/${s.total_cues} câu</span></h3>
+    <div class="bar"><div style="width:${pct}%"></div></div>
+    <div class="counter"><span>${pct}% hoàn thành</span><span>quét ${s.fps} fps</span></div>
+    <div class="plist">`;
+  // preview mới nhất lên trên
+  const list = [...s.preview].reverse();
+  for (const c of list) {
+    html += `<div class="cue">
+      <div class="src">${escapeHtml(c.src)}</div>
+      <div class="dst">${escapeHtml(c.dst)}</div>
+    </div>`;
+  }
+  html += `</div></div>`;
+  $("out").innerHTML = html;
+}
+
+function escapeHtml(t){
+  return String(t).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+}
+</script>
+</body></html>
+"""
