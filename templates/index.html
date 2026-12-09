@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dịch phụ đề cứng</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:640px;margin:0 auto;padding:16px;line-height:1.5}
+  h1{font-size:1.4rem}
+  label{display:block;margin-top:12px;font-weight:600}
+  input,select,button{font:inherit;width:100%;padding:10px;box-sizing:border-box;margin-top:4px}
+  button{background:#2563eb;color:#fff;border:0;border-radius:8px;margin-top:16px}
+  button:disabled{background:#94a3b8}
+  .row{display:flex;gap:8px}
+  .bar{height:10px;background:#e5e7eb;border-radius:6px;overflow:hidden;margin-top:12px}
+  .bar>div{height:100%;width:0;background:#2563eb;transition:width .3s}
+  #msg{margin-top:6px;color:#475569}
+  #err{color:#b91c1c}
+  a.btn{display:block;text-align:center;background:#16a34a;color:#fff;padding:10px;border-radius:8px;margin-top:8px;text-decoration:none}
+  table{width:100%;border-collapse:collapse;margin-top:12px;font-size:.9rem}
+  td{border-top:1px solid #e5e7eb;padding:6px 4px;vertical-align:top}
+  small{color:#64748b}
+</style>
+</head>
+<body>
+<h1>Dịch phụ đề cứng Trung → Việt</h1>
+<small>Tối đa {{ max_mb }} MB, {{ '%g' % max_min }} phút. Phụ đề mới sẽ che phụ đề cũ ở dải dưới video.</small>
+
+<label>Video
+  <input type="file" id="video" accept="video/*">
+</label>
+<div class="row">
+  <label style="flex:1">Ngôn ngữ gốc
+    <select id="src_lang">
+      <option value="zh-CN">Trung (giản thể)</option>
+      <option value="zh-TW">Trung (phồn thể)</option>
+      <option value="en">Anh</option>
+      <option value="ja">Nhật</option>
+      <option value="ko">Hàn</option>
+    </select>
+  </label>
+  <label style="flex:1">Dịch sang
+    <select id="dst_lang">
+      <option value="vi">Việt</option>
+      <option value="en">Anh</option>
+    </select>
+  </label>
+</div>
+<div class="row">
+  <label style="flex:1">Vùng phụ đề: từ (%)
+    <input type="number" id="band_top" value="85" min="0" max="99">
+  </label>
+  <label style="flex:1">đến (%)
+    <input type="number" id="band_bottom" value="98" min="1" max="100">
+  </label>
+</div>
+<small>Tính theo chiều cao video (0% = trên cùng, 100% = dưới cùng).</small>
+
+<button id="go">Bắt đầu</button>
+<div class="bar"><div id="fill"></div></div>
+<div id="msg"></div>
+<div id="err"></div>
+<div id="out"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+$('go').onclick = async () => {
+  const file = $('video').files[0];
+  if (!file) { $('err').textContent = 'Hãy chọn video.'; return; }
+  $('err').textContent = ''; $('out').innerHTML = '';
+  $('go').disabled = true; $('msg').textContent = 'Đang tải video lên...'; $('fill').style.width = '0';
+  const fd = new FormData();
+  fd.append('video', file);
+  for (const k of ['src_lang','dst_lang']) fd.append(k, $(k).value);
+  fd.append('band_top', $('band_top').value / 100);
+  fd.append('band_bottom', $('band_bottom').value / 100);
+  try {
+    const r = await fetch('/upload', {method:'POST', body: fd});
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || 'Lỗi tải lên');
+    poll(j.job_id);
+  } catch (e) { fail(e.message); }
+};
+function fail(m){ $('err').textContent = m; $('go').disabled = false; }
+async function poll(id) {
+  try {
+    const j = await (await fetch('/status/' + id)).json();
+    $('fill').style.width = j.progress + '%';
+    $('msg').textContent = j.message;
+    if (j.status === 'running') return setTimeout(() => poll(id), 1500);
+    $('go').disabled = false;
+    if (j.status === 'error') return fail(j.message);
+    let h = `<a class="btn" href="/download/${id}/video">Tải video đã dịch</a>
+             <a class="btn" style="background:#475569" href="/download/${id}/srt">Tải file SRT</a><table>`;
+    for (const s of j.segments)
+      h += `<tr><td>${s.start.toFixed(1)}s</td><td>${esc(s.src)}<br><b>${esc(s.vi)}</b></td></tr>`;
+    $('out').innerHTML = h + '</table>';
+  } catch (e) { setTimeout(() => poll(id), 3000); }
+}
+function esc(s){ return s.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+</script>
+</body>
+</html>
