@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: hardsub-translator
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: MAX_MINUTES
+        value: "5"
+      - key: MAX_UPLOAD_MB
+        value: "100"

@@ -1,5 +1,6 @@
-fastapi
-uvicorn
-python-multipart
-rapidocr-onnxruntime
-deep-translator
+flask==3.0.3
+gunicorn==22.0.0
+rapidocr-onnxruntime==1.3.24
+deep-translator==1.11.4
+pillow
+numpy
